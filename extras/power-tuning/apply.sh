@@ -123,26 +123,55 @@ if [[ ! "$invoking_user" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
   echo "Refusing to write sudoers policy: unexpected username '$invoking_user'" >&2
   exit 1
 fi
-# Fingerprint the bundled helper now; root re-checks the installed copy
-# against it, so a copy that changed in between is refused, not authorized.
-want_sha=$(/usr/bin/sha256sum "$HELPER_SRC" | /usr/bin/cut -d' ' -f1)
+# Bind the helper's bytes to ONE open file, never to the pathname. Root
+# must not reopen $HELPER_SRC: it sits in a caller-writable checkout, so a
+# same-UID process could swap it (e.g. for a symlink to a root-only file)
+# after it was checked, and root would copy whatever it then pointed at.
+#
+# So this unprivileged shell opens the file once as fd 3, after refusing a
+# symlink, and confirms fd 3 is the very inode the path named when checked
+# (lstat on the path vs. fstat on the fd: a symlink or replacement swapped in
+# between has a different inode). The fingerprint is taken through that fd
+# (/proc/$$/fd/3 reopens the open inode, not the path), and the same fd is
+# root's stdin below — root only ever sees bytes this user could read.
+# Rewriting the file in place afterwards changes neither the inode check nor
+# the fingerprint, so root's own hash of what it received catches that.
+if [ -L "$HELPER_SRC" ] || [ ! -f "$HELPER_SRC" ]; then
+  echo "Refusing: $HELPER_SRC is not a regular file (symlink?). Nothing was installed." >&2
+  exit 1
+fi
+exec 3<"$HELPER_SRC"
+src_id=$(/usr/bin/stat -c %d:%i -- "$HELPER_SRC")
+fd_id=$(/usr/bin/stat -L -c %d:%i -- "/proc/$$/fd/3")
+if [ ! -f "/proc/$$/fd/3" ] || [ "$src_id" != "$fd_id" ]; then
+  echo "Refusing: $HELPER_SRC changed while it was being opened. Nothing was installed." >&2
+  exit 1
+fi
+want_sha=$(/usr/bin/sha256sum < "/proc/$$/fd/3" | /usr/bin/cut -d' ' -f1)
 echo "    bundled helper sha256 $want_sha"
 
 # One root step installs the helper, verifies it, and only then writes the
 # rule — the rule can never point at a file this run didn't put there.
 #
-# The policy bytes go to root over a pipe instead of a caller-owned temp
-# file that root then reopens by path (a TOCTOU window: a same-UID process
-# could swap in different-but-valid sudoers syntax, and visudo only checks
-# grammar, not intent). Root creates the staged file itself, so it is
-# root:root and unwritable by the caller from its first byte; visudo checks
-# that exact file and a same-filesystem `mv` makes it live atomically.
-policy_line=$(printf '%s ALL=(root) NOPASSWD: %s\n' "$invoking_user" "$HELPER")
-printf '%s' "$policy_line" | sudo /usr/bin/bash -c '
+# Root stages the bytes from stdin (fd 3 above) into a file it creates with
+# mktemp: O_CREAT|O_EXCL, so a name planted in advance (symlink or not) is
+# never followed, and mode 0600 root:root from its first byte, so no other
+# process can open it. Only after the staged bytes match the fingerprint is
+# it chmod'ed 0755 and renamed over $HELPER (same directory, so atomic). A
+# mismatch deletes the still-private staging file; nothing readable is ever
+# exposed. The sudoers rule is staged the same way — its mktemp name has a
+# dot in it, which sudo ignores in sudoers.d — and root composes the line
+# itself from the username (re-validated) instead of taking policy bytes.
+sudo /usr/bin/bash -c '
   set -euo pipefail
-  src=$1 dest=$2 want=$3
-  fail() { echo "Refusing to grant passwordless sudo: $*" >&2; rm -f "$dest.new" "$rule.new"; exit 1; }
+  dest=$1 want=$2 user=$3
   rule=/etc/sudoers.d/battery-plus
+  stage= rstage=
+  trap '\''rm -f -- ${stage:+"$stage"} ${rstage:+"$rstage"}'\'' EXIT
+  fail() { echo "Refusing to grant passwordless sudo: $*" >&2; exit 1; }
+
+  [[ $user =~ ^[a-z_][a-z0-9_-]*$ ]] || fail "unexpected username"
+  [[ $want =~ ^[0-9a-f]{64}$ ]] || fail "malformed fingerprint"
 
   # Every directory sudo resolves the helper through must be root-owned and
   # not writable by anyone else, or the file could be swapped after the fact.
@@ -152,24 +181,31 @@ printf '%s' "$policy_line" | sudo /usr/bin/bash -c '
     [ $(( 0$(stat -c %a "$d") & 022 )) = 0 ] || fail "$d is group/other-writable"
   done
 
-  install -m 755 -o root -g root "$src" "$dest.new"
-  [ "$(sha256sum "$dest.new" | cut -d" " -f1)" = "$want" ] \
+  umask 077
+  stage=$(mktemp "$dest.XXXXXX")
+  head -c 1048576 > "$stage"
+  chown root:root "$stage"
+  [ "$(sha256sum "$stage" | cut -d" " -f1)" = "$want" ] \
     || fail "the bundled helper changed while installing"
-  mv -f "$dest.new" "$dest"
+  chmod 755 "$stage"
+  mv -f -- "$stage" "$dest"
+  stage=
 
   [ -f "$dest" ] && [ ! -L "$dest" ] || fail "$dest is not a regular file"
   [ "$(stat -c %u:%g:%a "$dest")" = 0:0:755 ] || fail "$dest is not root:root 0755"
   [ "$(sha256sum "$dest" | cut -d" " -f1)" = "$want" ] || fail "$dest does not match the bundled helper"
   echo "    installed and verified $dest"
 
-  umask 077
-  cat > "$rule.new"
-  chown root:root "$rule.new"
-  chmod 440 "$rule.new"
-  visudo -cf "$rule.new" >/dev/null || fail "sudoers syntax check failed"
-  mv -f "$rule.new" "$rule"
+  rstage=$(mktemp "$rule.XXXXXX")
+  printf "%s ALL=(root) NOPASSWD: %s\n" "$user" "$dest" > "$rstage"
+  chown root:root "$rstage"
+  chmod 440 "$rstage"
+  visudo -cf "$rstage" >/dev/null || fail "sudoers syntax check failed"
+  mv -f -- "$rstage" "$rule"
+  rstage=
   echo "    wrote $rule"
-' _ "$HELPER_SRC" "$HELPER" "$want_sha"
+' _ "$HELPER" "$want_sha" "$invoking_user" <&3
+exec 3<&-
 
 echo "==> RAPL counters root-only"
 # Earlier versions made energy_uj group-readable so the panel could sample

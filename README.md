@@ -138,7 +138,11 @@ being armed as an ACPI wakeup source (wake-on-wireless-LAN isn't used here).
 The Power-mode, CPU, and device toggles need root. The installer copies
 `bin/battery-plus-priv` to **`/usr/local/bin/battery-plus-priv`** (owned by
 root) and whitelists exactly that path in `/etc/sudoers.d/battery-plus`, so
-the panel invokes it through `sudo -n` with no prompt. Every branch of that
+the panel invokes it through `sudo -n` with no prompt. The copy never has root
+open the file in your checkout. Your own shell opens it once, refuses a
+symlink, and streams those bytes to root. Root writes them to a private
+(0600) staging file, checks the fingerprint, and only then makes the file
+0755 and renames it into place. Every branch of that
 helper is a fixed operation on a fixed sysfs path or a whitelisted TLP key —
 no argument is executed or used to build a path. Its one read-only branch,
 `rapl`, returns CPU power averaged over 0.4 s and rounded to 0.1 W, and is

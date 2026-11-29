@@ -117,6 +117,91 @@ check "sudoers rule is written only after the installed helper is verified" \
 check "apply.sh no longer has a branch that trusts an existing helper" \
   bash -c '! grep -q "if \[ -f /usr/local/bin/battery-plus-priv \]" "$1"' _ "$ap"
 
+# Finding: root re-opened the caller-writable $HELPER_SRC path after it had
+# been fingerprinted, so a same-UID swap to a symlink made root copy a
+# root-only file into a world-readable staging file. Run a copy of apply.sh
+# whose root step really executes (as this user, paths sent to $TMP; only
+# the root-ownership checks are removed), and swap the source mid-run.
+INST="$TMP/inst"; IROOT="$TMP/iroot"; ISTUB="$TMP/istub"
+mkdir -p "$INST/extras/power-tuning" "$INST/bin" "$ISTUB"
+sed -e "s|^HELPER=.*|HELPER=$IROOT/bin/battery-plus-priv|" \
+    -e "s|rule=/etc/sudoers.d/battery-plus|rule=$IROOT/sudoers.d/battery-plus|" \
+    -e '/for d in \/ \/usr/,/^  done$/d' \
+    -e 's|chown root:root|: |' \
+    -e "s|= 0:0:755|= $(id -u):$(id -g):755|" \
+    "$ROOT/extras/power-tuning/apply.sh" > "$INST/extras/power-tuning/apply.sh"
+cat > "$ISTUB/sudo" <<'EOF'
+#!/bin/bash
+echo "$*" >> "$SUDO_LOG"
+if [[ "$*" == *"Refusing to grant passwordless sudo"* ]]; then
+  [ -n "${SUDO_HOOK:-}" ] && bash -c "$SUDO_HOOK"
+  exec "$@"
+fi
+[ -t 0 ] || cat >/dev/null
+exit 0
+EOF
+# Root's sha256sum: before hashing, record the mode of every file in the
+# helper's directory, so any readable staging file would show up.
+cat > "$ISTUB/sha256sum" <<'EOF'
+#!/bin/bash
+for f in "$(dirname "$HELPER_DEST")"/*; do [ -e "$f" ] && stat -c '%a %n' "$f"; done >> "$MODE_LOG"
+exec /usr/bin/sha256sum "$@"
+EOF
+cat > "$ISTUB/systemctl" <<'EOF'
+#!/bin/bash
+case $1 in list-unit-files) echo "$3 enabled enabled" ;; is-enabled) echo enabled ;; esac
+EOF
+for c in udevadm omarchy lspci visudo; do printf '#!/bin/bash\nexit 0\n' > "$ISTUB/$c"; done
+chmod +x "$ISTUB"/*
+printf 'SECRET-ROOT-ONLY\n' > "$TMP/secret"
+export MODE_LOG="$TMP/modes.log" HELPER_DEST="$IROOT/bin/battery-plus-priv"
+src="$INST/bin/battery-plus-priv"
+run_inst() {  # $1 = hook run just before the root step (after fingerprinting)
+  rm -rf "$IROOT"; mkdir -p "$IROOT/bin" "$IROOT/sudoers.d"
+  rm -f "$src"; cp "$ROOT/bin/battery-plus-priv" "$src"
+  : > "$SUDO_LOG"; : > "$MODE_LOG"
+  echo y | PATH="$ISTUB:$PATH" SUDO_HOOK="$1" bash "$INST/extras/power-tuning/apply.sh" >/dev/null 2>&1
+}
+only_private_staging() {  # every staging file root ever showed is 0600
+  [ -s "$MODE_LOG" ] && ! grep -E 'battery-plus-priv\.' "$MODE_LOG" | grep -vq '^600 '
+}
+no_leftovers() { ! compgen -G "$IROOT/bin/battery-plus-priv.*" >/dev/null && ! compgen -G "$IROOT/sudoers.d/*.*" >/dev/null; }
+
+run_inst ''
+check "clean install exits 0" [ $? = 0 ]
+check "...installs the bundled bytes" cmp -s "$ROOT/bin/battery-plus-priv" "$HELPER_DEST"
+check "...mode 0755" [ "$(stat -c %a "$HELPER_DEST")" = 755 ]
+check "...writes the rule for this user only" \
+  grep -qx "$(id -un) ALL=(root) NOPASSWD: $HELPER_DEST" "$IROOT/sudoers.d/battery-plus"
+check "...stages the helper 0600 before verifying it" only_private_staging
+check "...leaves no staging files" no_leftovers
+check "root step is never handed the source path (bytes arrive on stdin)" \
+  bash -c '! grep -E "^'"'"' _ " "$1" | grep -q HELPER_SRC && ! grep -q "install -m 755" "$1"' _ "$ROOT/extras/power-tuning/apply.sh"
+
+run_inst "rm -f '$src'; ln -s '$TMP/secret' '$src'"
+check "source swapped for a symlink after fingerprinting: still installs the original bytes" \
+  bash -c '[ "$1" = 0 ] && cmp -s "$2" "$3"' _ $? "$ROOT/bin/battery-plus-priv" "$HELPER_DEST"
+check "...and the symlink target's bytes never reach a root-written file" \
+  bash -c '! grep -rqs SECRET-ROOT-ONLY "$1"' _ "$IROOT"
+check "...staging stayed 0600" only_private_staging
+
+run_inst "printf 'echo tampered\n' > '$src'"
+rc=$?
+check "source rewritten in place after fingerprinting is refused" [ "$rc" != 0 ]
+check "...no helper installed" [ ! -e "$HELPER_DEST" ]
+check "...no sudoers rule written" [ ! -e "$IROOT/sudoers.d/battery-plus" ]
+check "...the mismatched copy was only ever 0600" only_private_staging
+check "...and its staging file was removed" no_leftovers
+
+rm -rf "$IROOT"; mkdir -p "$IROOT/bin" "$IROOT/sudoers.d"
+rm -f "$src"; ln -s "$ROOT/bin/battery-plus-priv" "$src"
+: > "$SUDO_LOG"
+echo y | PATH="$ISTUB:$PATH" bash "$INST/extras/power-tuning/apply.sh" >/dev/null 2>&1
+rc=$?
+check "bundled helper that is already a symlink is refused" [ "$rc" != 0 ]
+check "...before the root install step runs" \
+  bash -c '! grep -q "Refusing to grant passwordless sudo" "$1" && [ ! -e "$2" ]' _ "$SUDO_LOG" "$HELPER_DEST"
+
 # Finding: revert.sh used to swallow failures and still say "Reverted".
 rv="$ROOT/extras/power-tuning/revert.sh"
 check "revert.sh has no '|| true'" bash -c '! grep -q "|| true" "$1"' _ "$rv"
