@@ -138,16 +138,34 @@ being armed as an ACPI wakeup source (wake-on-wireless-LAN isn't used here).
 The Power-mode, CPU, and device toggles need root. The installer copies
 `bin/battery-plus-priv` to **`/usr/local/bin/battery-plus-priv`** (owned by
 root) and whitelists exactly that path in `/etc/sudoers.d/battery-plus`, so
-the panel invokes it through `sudo -n` with no prompt. The copy never has root
-open the file in your checkout. Your own shell opens it once, refuses a
-symlink, and streams those bytes to root. Root writes them to a private
-(0600) staging file, checks the fingerprint, and only then makes the file
-0755 and renames it into place. Every branch of that
-helper is a fixed operation on a fixed sysfs path or a whitelisted TLP key —
-no argument is executed or used to build a path. Its one read-only branch,
-`rapl`, returns CPU power averaged over 0.4 s and rounded to 0.1 W, and is
-only called while the panel is open. Without the helper the panel falls back
-to a `pkexec` prompt per action and shows battery draw instead of CPU power.
+the panel invokes it through `sudo -n` with no prompt. Every helper
+branch is a fixed operation on a fixed sysfs path or a whitelisted TLP key.
+No argument is executed or used to build a path. Without the helper the
+panel falls back to a `pkexec` prompt per action and shows battery draw
+instead of CPU power.
+
+No installer has root open a file in your checkout, which any process
+running as you could swap out. That covers the helper, the TLP drop-in, and
+the Wi-Fi sleep hook and udev rule. Your own shell opens each file once,
+refuses a symlink, fingerprints the bytes, and streams them to root. Root
+writes them to a private (0600) staging file and checks the fingerprint.
+The TLP drop-in must also contain only plain `KEY=value` lines. Only then
+does root set the final mode and rename the file into place. Values taken
+from `lspci` (the NVMe and Wi-Fi PCI addresses) are used only if they are
+well-formed PCI addresses.
+
+**CPU power readings and the RAPL side channel.** The helper's one
+read-only branch, `rapl`, returns CPU package, core and uncore power,
+averaged over 0.4 s and rounded to 0.1 W. Fine-grained RAPL energy readings
+are a known side channel (PLATYPUS, CVE-2020-8694/8695), which is why the
+kernel makes the raw counters root-only, and they stay that way. The helper
+is passwordless, so any process running as you can call it. Calls are
+serialized and each takes 0.4 s, so the most anyone gets is about 2.5
+readings a second at 0.1 W resolution. PLATYPUS needs thousands of readings
+a second from counters that resolve tens of microjoules. The panel only asks for these readings
+while it is open. If you would rather not expose even this, skip
+`apply.sh`, or remove the sudoers rule (`revert.sh` does this). The panel
+then shows battery draw instead of CPU power.
 
 **Upgrading from an earlier version:** re-run `extras/power-tuning/apply.sh`.
 It redeploys the helper and removes the old `99-rapl-readable.rules` udev rule,

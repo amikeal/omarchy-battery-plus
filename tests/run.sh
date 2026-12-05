@@ -125,6 +125,7 @@ check "apply.sh no longer has a branch that trusts an existing helper" \
 INST="$TMP/inst"; IROOT="$TMP/iroot"; ISTUB="$TMP/istub"
 mkdir -p "$INST/extras/power-tuning" "$INST/bin" "$ISTUB"
 sed -e "s|^HELPER=.*|HELPER=$IROOT/bin/battery-plus-priv|" \
+    -e "s|^CONF=.*|CONF=$IROOT/tlp.d/01-omarchy-macbookair.conf|" \
     -e "s|rule=/etc/sudoers.d/battery-plus|rule=$IROOT/sudoers.d/battery-plus|" \
     -e '/for d in \/ \/usr/,/^  done$/d' \
     -e 's|chown root:root|: |' \
@@ -137,35 +138,47 @@ if [[ "$*" == *"Refusing to grant passwordless sudo"* ]]; then
   [ -n "${SUDO_HOOK:-}" ] && bash -c "$SUDO_HOOK"
   exec "$@"
 fi
+if [[ "$*" == *"Refusing to install"* ]]; then
+  [ -n "${FILE_HOOK:-}" ] && bash -c "$FILE_HOOK"
+  exec "$@"
+fi
 [ -t 0 ] || cat >/dev/null
 exit 0
 EOF
-# Root's sha256sum: before hashing, record the mode of every file in the
-# helper's directory, so any readable staging file would show up.
+# Root's sha256sum: before hashing, record the mode of every file under the
+# scratch root, so any readable staging file would show up.
 cat > "$ISTUB/sha256sum" <<'EOF'
 #!/bin/bash
-for f in "$(dirname "$HELPER_DEST")"/*; do [ -e "$f" ] && stat -c '%a %n' "$f"; done >> "$MODE_LOG"
+find "$MODE_ROOT" -type f -printf '%m %p\n' >> "$MODE_LOG"
 exec /usr/bin/sha256sum "$@"
 EOF
 cat > "$ISTUB/systemctl" <<'EOF'
 #!/bin/bash
 case $1 in list-unit-files) echo "$3 enabled enabled" ;; is-enabled) echo enabled ;; esac
 EOF
-for c in udevadm omarchy lspci visudo; do printf '#!/bin/bash\nexit 0\n' > "$ISTUB/$c"; done
+printf '#!/bin/bash\nprintf "%%s\\n" "${LSPCI_OUT:-}"\n' > "$ISTUB/lspci"
+for c in udevadm omarchy visudo; do printf '#!/bin/bash\nexit 0\n' > "$ISTUB/$c"; done
 chmod +x "$ISTUB"/*
 printf 'SECRET-ROOT-ONLY\n' > "$TMP/secret"
-export MODE_LOG="$TMP/modes.log" HELPER_DEST="$IROOT/bin/battery-plus-priv"
+export MODE_LOG="$TMP/modes.log" HELPER_DEST="$IROOT/bin/battery-plus-priv" MODE_ROOT="$IROOT"
 src="$INST/bin/battery-plus-priv"
-run_inst() {  # $1 = hook run just before the root step (after fingerprinting)
+conf="$INST/extras/power-tuning/tlp-macbookair.conf"
+CONF_DEST="$IROOT/tlp.d/01-omarchy-macbookair.conf"
+# $1 = hook run just before the helper's root step, $2 = before each file
+# install's root step (both after fingerprinting); $3 = what lspci prints.
+run_inst() {
   rm -rf "$IROOT"; mkdir -p "$IROOT/bin" "$IROOT/sudoers.d"
   rm -f "$src"; cp "$ROOT/bin/battery-plus-priv" "$src"
+  rm -f "$conf"; cp "$ROOT/extras/power-tuning/tlp-macbookair.conf" "$conf"
   : > "$SUDO_LOG"; : > "$MODE_LOG"
-  echo y | PATH="$ISTUB:$PATH" SUDO_HOOK="$1" bash "$INST/extras/power-tuning/apply.sh" >/dev/null 2>&1
+  echo y | PATH="$ISTUB:$PATH" SUDO_HOOK="$1" FILE_HOOK="${2:-}" LSPCI_OUT="${3:-}" \
+    bash "$INST/extras/power-tuning/apply.sh" >/dev/null 2>&1
 }
-only_private_staging() {  # every staging file root ever showed is 0600
-  [ -s "$MODE_LOG" ] && ! grep -E 'battery-plus-priv\.' "$MODE_LOG" | grep -vq '^600 '
+# mktemp's staging names end in .XXXXXX: every one root ever showed is 0600.
+only_private_staging() {
+  [ -s "$MODE_LOG" ] && ! grep -E '\.[A-Za-z0-9]{6}$' "$MODE_LOG" | grep -vq '^600 '
 }
-no_leftovers() { ! compgen -G "$IROOT/bin/battery-plus-priv.*" >/dev/null && ! compgen -G "$IROOT/sudoers.d/*.*" >/dev/null; }
+no_leftovers() { ! find "$MODE_ROOT" -type f -regex '.*\.[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]$' | grep -q .; }
 
 run_inst ''
 check "clean install exits 0" [ $? = 0 ]
@@ -201,6 +214,96 @@ rc=$?
 check "bundled helper that is already a symlink is refused" [ "$rc" != 0 ]
 check "...before the root install step runs" \
   bash -c '! grep -q "Refusing to grant passwordless sudo" "$1" && [ ! -e "$2" ]' _ "$SUDO_LOG" "$HELPER_DEST"
+
+# Finding: root ran `install` on $HERE/tlp-macbookair.conf, re-opening a
+# caller-writable path, so a same-UID swap to a symlink made root copy a
+# root-only file into the world-readable /etc/tlp.d drop-in.
+check "no installer hands root a path inside the checkout" \
+  bash -c '! grep -nE "sudo .*install .*\\\$(HERE|PLUGIN|HELPER_SRC)" "$@"' _ \
+  "$ROOT/extras/power-tuning/apply.sh" "$ROOT/extras/wifi-suspend-fix/apply.sh"
+
+run_inst ''
+check "TLP drop-in: installs the bundled bytes" cmp -s "$ROOT/extras/power-tuning/tlp-macbookair.conf" "$CONF_DEST"
+check "...mode 0644" [ "$(stat -c %a "$CONF_DEST")" = 644 ]
+check "...staged 0600" only_private_staging
+check "...leaves no staging files" no_leftovers
+
+run_inst '' "rm -f '$conf'; ln -s '$TMP/secret' '$conf'"
+check "TLP drop-in swapped for a symlink after fingerprinting: original bytes installed" \
+  bash -c '[ "$1" = 0 ] && cmp -s "$2" "$3"' _ $? "$ROOT/extras/power-tuning/tlp-macbookair.conf" "$CONF_DEST"
+check "...and the symlink target's bytes never reach a root-written file" \
+  bash -c '! grep -rqs SECRET-ROOT-ONLY "$1"' _ "$IROOT"
+
+run_inst '' "printf 'TLP_ENABLE=0\n' > '$conf'"
+rc=$?
+check "TLP drop-in rewritten in place after fingerprinting is refused" [ "$rc" != 0 ]
+check "...nothing installed, staging removed" bash -c '[ ! -e "$1" ] && ! find "$2" -name "*.conf.*" | grep -q .' _ "$CONF_DEST" "$IROOT"
+
+rm -rf "$IROOT"; mkdir -p "$IROOT/bin" "$IROOT/sudoers.d"
+printf 'TLP_ENABLE=1\nCPU_BOOST_ON_BAT=$(touch %s/pwned)\n' "$TMP" > "$conf"
+: > "$SUDO_LOG"
+echo y | PATH="$ISTUB:$PATH" bash "$INST/extras/power-tuning/apply.sh" >/dev/null 2>&1
+check "a TLP drop-in with shell syntax in a value is refused" \
+  bash -c '[ "$1" != 0 ] && [ ! -e "$2" ]' _ $? "$CONF_DEST"
+
+run_inst '' '' '0000:01:00.0 Non-Volatile memory controller: Apple Inc. ANS2'
+check "a well-formed NVMe address is denylisted" \
+  bash -c '[ "$1" = 0 ] && tail -1 "$2" | grep -qx "RUNTIME_PM_DENYLIST=\"0000:01:00.0\""' _ $? "$CONF_DEST"
+run_inst '' '' '0000:01:00.0"$(id) Non-Volatile memory controller'
+check "a malformed NVMe address from a shadowed lspci is never written" \
+  bash -c '[ "$1" = 0 ] && cmp -s "$2" "$3"' _ $? "$ROOT/extras/power-tuning/tlp-macbookair.conf" "$CONF_DEST"
+
+echo "Wi-Fi suspend fix install"
+# Same finding, same fix: the sleep hook (run as root on every suspend) and
+# the udev rule were installed by root re-opening checkout paths.
+WINST="$TMP/winst/extras/wifi-suspend-fix"; WROOT="$TMP/wroot"; mkdir -p "$WINST"
+sed -e "s|^HOOK=.*|HOOK=$WROOT/system-sleep/battery-plus-wifi-suspend-fix|" \
+    -e "s|^RULE=.*|RULE=$WROOT/rules.d/81-battery-plus-disable-wifi-wakeup.rules|" \
+    -e 's|chown root:root|: |' \
+    "$ROOT/extras/wifi-suspend-fix/apply.sh" > "$WINST/apply.sh"
+whook="$WINST/battery-plus-wifi-suspend-fix"; wrule="$WINST/81-disable-wifi-wakeup.rules"
+WHOOK_DEST="$WROOT/system-sleep/battery-plus-wifi-suspend-fix"
+WRULE_DEST="$WROOT/rules.d/81-battery-plus-disable-wifi-wakeup.rules"
+BCM='0000:03:00.0 Network controller [0280]: Broadcom Inc. BCM4377b [14e4:4488]'
+run_wifi() {  # $1 = hook before each root install, $2 = what lspci prints
+  rm -rf "$WROOT"; mkdir -p "$WROOT"
+  rm -f "$whook" "$wrule"
+  cp "$ROOT/extras/wifi-suspend-fix/battery-plus-wifi-suspend-fix" "$whook"
+  cp "$ROOT/extras/wifi-suspend-fix/81-disable-wifi-wakeup.rules" "$wrule"
+  : > "$SUDO_LOG"; : > "$MODE_LOG"
+  echo y | PATH="$ISTUB:$PATH" MODE_ROOT="$WROOT" FILE_HOOK="$1" LSPCI_OUT="${2:-$BCM}" \
+    bash "$WINST/apply.sh" >/dev/null 2>&1
+}
+MODE_ROOT=$WROOT
+run_wifi ''
+check "clean install exits 0" [ $? = 0 ]
+check "...installs the bundled hook, mode 0755" \
+  bash -c 'cmp -s "$1" "$2" && [ "$(stat -c %a "$2")" = 755 ]' _ "$ROOT/extras/wifi-suspend-fix/battery-plus-wifi-suspend-fix" "$WHOOK_DEST"
+check "...installs the bundled rule, mode 0644" \
+  bash -c 'cmp -s "$1" "$2" && [ "$(stat -c %a "$2")" = 644 ]' _ "$ROOT/extras/wifi-suspend-fix/81-disable-wifi-wakeup.rules" "$WRULE_DEST"
+check "...staged 0600" only_private_staging
+check "...leaves no staging files" no_leftovers
+check "...triggers udev for the detected card" grep -q -- '--sysname-match=0000:03:00.0' "$SUDO_LOG"
+
+run_wifi "rm -f '$whook'; ln -s '$TMP/secret' '$whook'"
+check "hook swapped for a symlink after fingerprinting: original bytes installed" \
+  bash -c '[ "$1" = 0 ] && cmp -s "$2" "$3"' _ $? "$ROOT/extras/wifi-suspend-fix/battery-plus-wifi-suspend-fix" "$WHOOK_DEST"
+check "...and the symlink target's bytes never reach a root-written file" \
+  bash -c '! grep -rqs SECRET-ROOT-ONLY "$1"' _ "$WROOT"
+
+run_wifi "[ -s '$WROOT/system-sleep/battery-plus-wifi-suspend-fix' ] || printf '#!/bin/sh\nid\n' > '$whook'"
+rc=$?
+check "hook rewritten in place after fingerprinting is refused" [ "$rc" != 0 ]
+check "...no hook installed, staging removed" bash -c '[ ! -e "$1" ] && ! find "$2" -type f | grep -q .' _ "$WHOOK_DEST" "$WROOT"
+
+run_wifi "rm -f '$wrule'; ln -s '$TMP/secret' '$wrule'"
+check "rule swapped for a symlink: root never copies the target" \
+  bash -c '! grep -rqs SECRET-ROOT-ONLY "$1"' _ "$WROOT"
+
+run_wifi '' '0000:03:00.* Network controller [0280]: Broadcom Inc. [14e4:4488]'
+check "a malformed PCI address from a shadowed lspci never reaches udevadm" \
+  bash -c '! grep -q -- "--sysname-match" "$1"' _ "$SUDO_LOG"
+MODE_ROOT=$IROOT
 
 # Finding: revert.sh used to swallow failures and still say "Reverted".
 rv="$ROOT/extras/power-tuning/revert.sh"

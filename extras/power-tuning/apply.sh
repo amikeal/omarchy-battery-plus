@@ -23,6 +23,70 @@ if [ ! -f "$HELPER_SRC" ]; then
   exit 1
 fi
 
+PCI_ADDR_RE='^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$'
+
+# Install one file from this checkout as root, without root ever opening a
+# path inside the checkout. The checkout is caller-writable, so a same-UID
+# process could swap a source for a symlink to a root-only file (or for
+# other bytes) between any check and root's open, and root would then copy
+# whatever it found into a world-readable system file.
+#
+# So this unprivileged shell opens the source once as fd 3 (refusing a
+# symlink, then confirming fd 3 is the inode the path named), fingerprints
+# the bytes through that fd, and hands root that same fd as stdin. Root only
+# ever receives bytes this user could read. Root stages them in a mktemp
+# file in the destination directory (O_EXCL, 0600 root:root from the first
+# byte), refuses them unless they match the fingerprint (and, for CHECK=tlp,
+# unless every line is blank, a comment or KEY=value), and only then sets
+# the mode and renames over DEST. Any dynamic line (the NVMe denylist) is
+# composed by root from a re-validated value, never taken as bytes.
+#
+#   root_install SRC DEST MODE CHECK [NVME]     CHECK: tlp | none
+root_install() {
+  local src=$1 dest=$2 mode=$3 check=$4 nvme=${5:-} src_id fd_id sha
+  if [ -L "$src" ] || [ ! -f "$src" ]; then
+    echo "Refusing: $src is not a regular file (symlink?). Nothing was installed." >&2
+    exit 1
+  fi
+  exec 3<"$src"
+  src_id=$(/usr/bin/stat -c %d:%i -- "$src")
+  fd_id=$(/usr/bin/stat -L -c %d:%i -- "/proc/$$/fd/3")
+  if [ ! -f "/proc/$$/fd/3" ] || [ "$src_id" != "$fd_id" ]; then
+    echo "Refusing: $src changed while it was being opened. Nothing was installed." >&2
+    exit 1
+  fi
+  sha=$(/usr/bin/sha256sum < "/proc/$$/fd/3" | /usr/bin/cut -d' ' -f1)
+  sudo /usr/bin/bash -c '
+    set -euo pipefail
+    dest=$1 mode=$2 want=$3 check=$4 nvme=$5 re=$6
+    stage=
+    trap '\''rm -f -- ${stage:+"$stage"}'\'' EXIT
+    fail() { echo "Refusing to install $dest: $*" >&2; exit 1; }
+
+    [[ $mode =~ ^[0-7]{3}$ ]] || fail "bad mode"
+    [[ $want =~ ^[0-9a-f]{64}$ ]] || fail "malformed fingerprint"
+    [[ -z $nvme || $nvme =~ $re ]] || fail "malformed NVMe address"
+
+    umask 022
+    mkdir -p -- "${dest%/*}"
+    umask 077
+    stage=$(mktemp "$dest.XXXXXX")
+    head -c 1048576 > "$stage"
+    chown root:root "$stage"
+    [ "$(sha256sum "$stage" | cut -d" " -f1)" = "$want" ] \
+      || fail "the source changed while installing"
+    if [ "$check" = tlp ]; then
+      ! grep -qvE "^[[:space:]]*(#.*)?\$|^[A-Z][A-Z0-9_]*=[^\$\`\\;]*\$" "$stage" \
+        || fail "not a plain TLP config (unexpected line)"
+    fi
+    [ -z "$nvme" ] || printf "\n# auto-detected on install\nRUNTIME_PM_DENYLIST=\"%s\"\n" "$nvme" >> "$stage"
+    chmod "$mode" "$stage"
+    mv -f -- "$stage" "$dest"
+    stage=
+  ' _ "$dest" "$mode" "$sha" "$check" "$nvme" "$PCI_ADDR_RE" <&3
+  exec 3<&-
+}
+
 cat <<EOF
 This will:
   • install   tlp  powertop  (pacman)
@@ -85,12 +149,15 @@ sudo /usr/bin/bash -c '
 ' _ "$CONF" "$STATEDIR"
 
 echo "==> TLP drop-in"
-sudo install -Dm644 -o root -g root "$HERE/tlp-macbookair.conf" "$CONF"
-nvme=$(lspci -D 2>/dev/null | awk '/Non-Volatile memory|NVMe/{print $1; exit}')
-if [ -n "${nvme:-}" ]; then
-  printf '\n# auto-detected on install\nRUNTIME_PM_DENYLIST="%s"\n' "$nvme" | sudo tee -a "$CONF" >/dev/null
-  echo "    NVMe $nvme kept out of runtime PM"
+# lspci is resolved through the caller's PATH, so its answer is only used
+# if it is a well-formed PCI address; root checks it again before writing.
+nvme=$(lspci -D 2>/dev/null | awk '/Non-Volatile memory|NVMe/{print $1; exit}' || true)
+if [ -n "$nvme" ] && [[ ! $nvme =~ $PCI_ADDR_RE ]]; then
+  echo "    ignoring unexpected NVMe address from lspci: '$nvme'" >&2
+  nvme=
 fi
+root_install "$HERE/tlp-macbookair.conf" "$CONF" 644 tlp "$nvme"
+[ -z "$nvme" ] || echo "    NVMe $nvme kept out of runtime PM"
 
 echo "==> services"
 if systemctl list-unit-files --no-legend power-profiles-daemon.service | grep -q .; then
