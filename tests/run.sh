@@ -265,14 +265,16 @@ whook="$WINST/battery-plus-wifi-suspend-fix"; wrule="$WINST/81-disable-wifi-wake
 WHOOK_DEST="$WROOT/system-sleep/battery-plus-wifi-suspend-fix"
 WRULE_DEST="$WROOT/rules.d/81-battery-plus-disable-wifi-wakeup.rules"
 BCM='0000:03:00.0 Network controller [0280]: Broadcom Inc. BCM4377b [14e4:4488]'
-run_wifi() {  # $1 = hook before each root install, $2 = what lspci prints
+run_wifi() {  # $1 = hook before each root install, $2 = what lspci prints,
+              # $3 = contents of an already installed sleep hook, $4 = apply.sh option
   rm -rf "$WROOT"; mkdir -p "$WROOT"
+  [ -z "${3:-}" ] || { mkdir -p "$WROOT/system-sleep"; printf '%s\n' "$3" > "$WHOOK_DEST"; }
   rm -f "$whook" "$wrule"
   cp "$ROOT/extras/wifi-suspend-fix/battery-plus-wifi-suspend-fix" "$whook"
   cp "$ROOT/extras/wifi-suspend-fix/81-disable-wifi-wakeup.rules" "$wrule"
   : > "$SUDO_LOG"; : > "$MODE_LOG"
   echo y | PATH="$ISTUB:$PATH" MODE_ROOT="$WROOT" FILE_HOOK="$1" LSPCI_OUT="${2:-$BCM}" \
-    bash "$WINST/apply.sh" >/dev/null 2>&1
+    bash "$WINST/apply.sh" ${4:+"$4"} >/dev/null 2>&1
 }
 MODE_ROOT=$WROOT
 run_wifi ''
@@ -303,6 +305,43 @@ check "rule swapped for a symlink: root never copies the target" \
 run_wifi '' '0000:03:00.* Network controller [0280]: Broadcom Inc. [14e4:4488]'
 check "a malformed PCI address from a shadowed lspci never reaches udevadm" \
   bash -c '! grep -q -- "--sysname-match" "$1"' _ "$SUDO_LOG"
+
+# A customised sleep hook under the same name must survive both scripts.
+bundled="$ROOT/extras/wifi-suspend-fix/battery-plus-wifi-suspend-fix"
+bundled_sha=$(sha256sum < "$bundled" | cut -d' ' -f1)
+for s in apply revert; do
+  check "$s.sh lists the bundled hook's hash as shipped" \
+    grep -q "^SHIPPED_HOOKS=.*$bundled_sha" "$ROOT/extras/wifi-suspend-fix/$s.sh"
+done
+custom='#!/bin/sh
+echo custom'
+run_wifi '' '' "$custom"
+check "a customised hook is kept, and the run succeeds" \
+  bash -c '[ "$1" = 0 ] && [ "$(cat "$2")" = "$3" ]' _ $? "$WHOOK_DEST" "$custom"
+check "...while the udev rule is still installed" \
+  cmp -s "$ROOT/extras/wifi-suspend-fix/81-disable-wifi-wakeup.rules" "$WRULE_DEST"
+run_wifi '' '' "$custom" --force
+check "...and --force replaces it" cmp -s "$bundled" "$WHOOK_DEST"
+run_wifi '' '' "$(cat "$bundled")"
+check "Battery+'s own hook is reinstalled as before" \
+  bash -c 'cmp -s "$1" "$2" && [ "$(stat -c %a "$2")" = 755 ]' _ "$bundled" "$WHOOK_DEST"
+
+sed -e "s|^HOOK=.*|HOOK=$WHOOK_DEST|" -e "s|^RULE=.*|RULE=$WRULE_DEST|" \
+  "$ROOT/extras/wifi-suspend-fix/revert.sh" > "$WINST/revert.sh"
+# This sudo really deletes, but only inside the scratch root.
+RSTUB="$TMP/rstub"; mkdir -p "$RSTUB"
+printf '#!/bin/bash\n[[ "$1 $2 $3" == "rm -f %s/"* ]] && exec "$@"\nexit 0\n' "$WROOT" > "$RSTUB/sudo"
+chmod +x "$RSTUB/sudo"
+wifi_revert() { PATH="$RSTUB:$PATH" bash "$WINST/revert.sh" "$@" </dev/null >/dev/null 2>&1; }
+gone() { [ ! -e "$1" ]; }
+wifi_revert
+check "revert removes Battery+'s own hook" gone "$WHOOK_DEST"
+check "...and the udev rule" gone "$WRULE_DEST"
+run_wifi '' '' "$custom"; wifi_revert
+check "revert keeps a customised hook" [ -e "$WHOOK_DEST" ]
+check "...but removes the udev rule" gone "$WRULE_DEST"
+wifi_revert --force
+check "...and --force removes the hook too" gone "$WHOOK_DEST"
 MODE_ROOT=$IROOT
 
 # Finding: revert.sh used to swallow failures and still say "Reverted".

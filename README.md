@@ -133,6 +133,9 @@ suspend and reloads them after resume, plus a udev rule that stops the card
 being armed as an ACPI wakeup source (wake-on-wireless-LAN isn't used here).
 `extras/wifi-suspend-fix/revert.sh` undoes both.
 
+If you have replaced the sleep hook with your own version, both scripts notice
+and leave it alone. Pass `--force` to replace or remove it anyway.
+
 ## Privileges
 
 The Power-mode, CPU, and device toggles need root. The installer copies

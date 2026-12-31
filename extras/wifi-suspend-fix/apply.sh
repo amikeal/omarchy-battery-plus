@@ -1,11 +1,23 @@
 #!/usr/bin/env bash
 # Battery+ — install the BCM4377b (Intel MacBook Air 9,1 / T2) suspend fix.
 # Run as your normal user:   bash extras/wifi-suspend-fix/apply.sh
+# An installed sleep hook that isn't Battery+'s own is kept; --force replaces it.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 HOOK=/usr/lib/systemd/system-sleep/battery-plus-wifi-suspend-fix
 RULE=/etc/udev/rules.d/81-battery-plus-disable-wifi-wakeup.rules
+# sha256 of every hook version Battery+ has shipped, so an older one is still
+# upgraded but a hook someone customised is not overwritten. Add the new hash
+# here and in revert.sh whenever the hook changes.
+SHIPPED_HOOKS="b73677d9c63f49f170f3c16343bfc43650273ae22e51b104d5d485ce77c72ebd"
+
+force=false
+case "${1:-}" in
+  "") ;;
+  --force) force=true ;;
+  *) echo "usage: $0 [--force]" >&2; exit 2 ;;
+esac
 
 [ "$(id -u)" -ne 0 ] || { echo "Run as your normal user, not root — it calls sudo itself."; exit 1; }
 
@@ -73,13 +85,35 @@ root_install() {
   exec 3<&-
 }
 
-cat <<EOF
-This will:
+# True if a hook is installed that Battery+ never shipped. One that can't be
+# read counts as custom: when in doubt, leave it alone.
+hook_is_custom() {
+  [ -e "$HOOK" ] || [ -L "$HOOK" ] || return 1
+  local sha
+  sha=$(/usr/bin/sha256sum < "$HOOK" | /usr/bin/cut -d' ' -f1) || return 0
+  [[ " $SHIPPED_HOOKS " != *" $sha "* ]]
+}
+
+keep_hook=false
+if ! $force && hook_is_custom; then keep_hook=true; fi
+
+echo "This will:"
+if $keep_hook; then
+  cat <<EOF
+  • keep      $HOOK
+                (it isn't a version Battery+ installed, so it may be a
+                customised fix; to replace it, run ./apply.sh --force)
+EOF
+else
+  cat <<EOF
   • install   $HOOK
                 (unloads brcmfmac before suspend, reloads it after resume —
                 works around a known PCI power-management timeout on this
                 chip that can otherwise crash-loop suspend and drain the
                 battery in hours)
+EOF
+fi
+cat <<EOF
   • install   $RULE
                 (stops the Wi-Fi card being armed as a suspend wakeup source)
 
@@ -88,7 +122,7 @@ EOF
 read -rp $'\nProceed? [y/N] ' a
 [[ ${a,,} == y ]] || { echo "aborted"; exit 0; }
 
-root_install "$HERE/battery-plus-wifi-suspend-fix" "$HOOK" 755
+$keep_hook || root_install "$HERE/battery-plus-wifi-suspend-fix" "$HOOK" 755
 root_install "$HERE/81-disable-wifi-wakeup.rules" "$RULE" 644
 sudo udevadm control --reload
 # lspci comes from the caller's PATH: only pass on a well-formed address.
